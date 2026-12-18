@@ -24,13 +24,14 @@ export function createDomain(host) {
     if (!value) fail('Record not found.');
     return {...JSON.parse(value.data), id:value.id, ...(value.wallet ? {wallet:value.wallet} : {}), ...(value.source_id ? {source_id:value.source_id} : {}), ...(table === 'sources' ? {deleted:value.deleted} : {})};
   }
-  function save(table, value) {
+  function save(table, value, txId) {
     const record = {id:value.id, data:JSON.stringify(value)};
     if (table === 'sources' || table === 'attempts') record.wallet = value.wallet;
     if (table === 'attempts' || table === 'receipts') record.source_id = value.source_id;
     if (table === 'receipts') record.hidden = value.hidden === true;
     if (table === 'sources') record.deleted = value.deleted === true;
-    host.set(table, record);
+    if (table === 'attempts') record.submission = value.submission || '';
+    host.set(table, record, txId);
     return value;
   }
   function all(table, filters = {}) {
@@ -73,9 +74,20 @@ export function createDomain(host) {
   
   function validateSource(r) {
     const webhook = text(r.webhook, 'webhook URL', 2048, false);
-    if (webhook && !/^https:\/\/[^\s/@]+(?:\/[^\s]*)?$/.test(webhook)) fail('Webhooks require an approved HTTPS destination.');
+    if (webhook) {
+      // Core enforces approved origins, DNS pinning and private address restrictions.
+      const match = /^https:\/\/([^\/:?#@\\\s]+)(?::(\d{1,5}))?(?:[/?][^#\\\s]*)?$/i.exec(webhook);
+      if (!match || /[\u0000-\u001f\u007f]/.test(webhook) ||
+          (match[2] && (Number(match[2]) < 1 || Number(match[2]) > 65535)) ||
+          !match[1].includes('.') || match[1].length > 253 ||
+          match[1].split('.').some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label)) ||
+          /(?:^|\.)(?:localhost|local|internal)$/i.test(match[1]) ||
+          /^(?:0|127|10|169\.254|172\.(?:1[6-9]|2\d|3[01])|192\.168)\./.test(match[1])) {
+        fail('Use a public HTTPS webhook without credentials or a fragment.');
+      }
+    }
     return {name:text(r.name,'name'), description:text(r.description,'description',4000,false),
-      amount:integer(r.amount,'price',0), flatrate:r.flatrate === true || r.flatrate === 1, webhook};
+      amount:integer(r.amount,'price',1,100000000), flatrate:r.flatrate === true || r.flatrate === 1, webhook};
   }
   function publicSource(s) { return {id:s.id, name:s.name, description:s.description, amount:s.amount, flatrate:s.flatrate}; }
   function paymentMemo(s) { return `Ticket: ${s.name}`.slice(0,512); }
@@ -87,21 +99,36 @@ export function createDomain(host) {
   }
 
 
-  function begin(s, request, lnurl = false) {
+  function paymentResponse(attempt) {
+    const {id, payment_hash, payment_request, sats, expires_at, amount_msat} = attempt;
+    return {attempt:id, payment_hash, payment_request, sats, expires_at, amount_msat};
+  }
+  function begin(s, request) {
     const details = paymentDetails(s, request);
+    const submission = text(request.submission, 'submission key', 32);
+    if (!/^[a-f0-9]{32}$/.test(submission)) fail('Invalid submission key.');
+    // create-payment runs under the same owner lock as settlement and deletion.
+    // The client key is independent of the public status ID and cannot choose a row ID.
+    const previous = host.page('attempts', {source_id:s.id, submission}, 0, 1).rows[0];
+    if (previous) {
+      const attempt = JSON.parse(previous.data);
+      if (['name','email','ltext'].some(k => attempt.details[k] !== details.data[k])) {
+        fail('This submission key was already used for another ticket.');
+      }
+      if (!attempt.payment_request) fail('Invoice creation was interrupted. Check payment before starting a new ticket.');
+      if (recover(attempt)) return {attempt:attempt.id, paid:true};
+      if (attempt.wallet !== s.wallet || attempt.sats !== details.sats ||
+          attempt.details.webhook !== s.webhook) fail('The form changed. Check payment before starting a new ticket.');
+      return paymentResponse(attempt);
+    }
     const id = host.id();
-    // Persist the wallet, price, and private payload before requesting an invoice.
-    // A payment event may arrive before the invoice call returns.
-    const attempt = {id, source_id:s.id, wallet:s.wallet, credit:details.credit, sats:details.sats,
+    const attempt = {id, submission, source_id:s.id, wallet:s.wallet, credit:details.credit, sats:details.sats,
       amount_msat:integer(details.sats * 1000, 'invoice amount'), time:host.now(), details:details.data,
       payment_hash:'', payment_request:'', expires_at:0};
     save('attempts', attempt);
-    const invoice = host.invoice(id, details.sats, paymentMemo(s), details.metadata);
+    const invoice = host.invoice(id, details.sats, paymentMemo(s));
     if (invoice.amount_msat !== attempt.amount_msat) fail('The returned invoice amount does not match the requested price.');
-    save('attempts', {...attempt, ...invoice});
-    const response = {...invoice, bolt11:invoice.payment_request, attempt:id, sats:details.sats};
-    if (lnurl) return {pr:invoice.payment_request, routes:[], successAction:{tag:'message', message:details.data.word}};
-    return response;
+    return paymentResponse(save('attempts', {...attempt, ...invoice}));
   }
   function recordEvent(event) {
     const extra = event.extra || {};
@@ -114,32 +141,64 @@ export function createDomain(host) {
     const binding = event.payment?.extension_context;
     if (binding && (binding.source_id !== attempt.id || binding.extension_id !== EXTENSION || binding.wallet_id !== event.walletId)) fail('Invalid payment binding.');
     if (!binding && event.walletId !== attempt.wallet) fail('Settlement wallet does not match.');
-    let receipt;
+    return recordReceipt(attempt, hash, true);
+  }
+  function recover(attempt, dispatch = false) {
+    const hash = attempt.payment_hash;
+    if (!hash) return false;
+    const saved = host.get('receipts', hash);
+    if (saved) {
+      const receipt = JSON.parse(saved.data);
+      if (receipt.attempt !== attempt.id) fail('Payment binding mismatch.');
+      if (dispatch && awaitingDelivery(receipt)) deliver(receipt, attempt.details);
+      return true;
+    }
+    // The host checks owner, wallet, extension, hash and the attempt's source ID.
+    const status = host.invoiceStatus(hash, attempt.id);
+    if (Number(status.amountMsat) !== attempt.amount_msat) fail('Payment amount mismatch.');
+    if (!status.paid || status.pending || status.failed) return false;
+    recordReceipt(attempt, hash, dispatch);
+    return true;
+  }
+  function awaitingDelivery(receipt) {
+    return receipt.webhook_requested && !receipt.hidden && !host.get('deliveries', receipt.id);
+  }
+  function recordReceipt(attempt, hash, dispatch) {
     const existing = host.get('receipts', hash);
-    if (existing) receipt = row('receipts', hash);
-    else {
+    let receipt;
+    if (existing) {
+      receipt = JSON.parse(existing.data);
+      if (receipt.attempt !== attempt.id) fail('Payment binding mismatch.');
+    } else {
       receipt = {id:hash, source_id:attempt.source_id, attempt:attempt.id, wallet:attempt.wallet,
         credit:attempt.credit, sats:attempt.sats, amount_msat:attempt.amount_msat, time:host.now(),
-        paid:true, details:KIND === 'lnticket' ? {...attempt.details, ltext:''} : attempt.details};
-      // A stable hash key makes repeated/concurrent settlement writes converge.
+        paid:true, webhook_requested:!!attempt.details.webhook};
       save('receipts', receipt);
     }
-    if (KIND === 'lnticket') deliver(receipt);
+    // Permission errors may name the denied origin. Never dispatch from public APIs.
+    if (dispatch && awaitingDelivery(receipt)) deliver(receipt, attempt.details);
     return {paid:true, payment_hash:hash};
   }
-  function deliver(receipt) {
-    const details = row('attempts', receipt.attempt).details;
-    const url = details.webhook;
-    if (!url) return {status:'not-configured'};
+  function deliver(receipt, details, retry = false) {
+    if (receipt.hidden) fail('Ticket was deleted.');
     const previous = host.get('deliveries', receipt.id);
-    if (previous && JSON.parse(previous.data).status === 'delivered') return {status:'delivered'};
-    let status = 'failed';
-    try {
-      const code = host.post(url, {form:receipt.source_id, name:details.name, email:details.email, content:details.ltext}, receipt.id);
-      if (code >= 200 && code < 300) status = 'delivered';
-    } catch (_) { /* Keep the paid receipt and expose a merchant retry. */ }
-    save('deliveries', {id:receipt.id, status, time:host.now()});
-    return {status};
+    const last = previous && JSON.parse(previous.data);
+    if (last?.status === 'delivered') return {status:'delivered'};
+    if (!details.webhook) return {status:'not-configured'};
+    const form = source(receipt.source_id, true);
+    // Never use a revoked destination. Only the owner may redirect a failed delivery.
+    if (form.deleted || !form.webhook) return {status:'disabled'};
+    if (!retry && form.webhook !== details.webhook) return {status:'changed'};
+    // Host rejections and network timeouts can trap the guest without a JS exception.
+    // Save an indeterminate outcome first, after the durable receipt.
+    const delivery = {id:receipt.id, attempts:(last?.attempts || 0) + 1, time:host.now(), status:'unconfirmed'};
+    save('deliveries', delivery);
+    const code = host.post(form.webhook, {
+      form:receipt.source_id, name:details.name, email:details.email, content:details.ltext
+    }, receipt.id);
+    const status = code >= 200 && code < 300 ? 'delivered' : 'failed';
+    save('deliveries', {...delivery, code, status});
+    return {status, code};
   }
   return {
     listWallets() { return host.wallets(); },
@@ -164,31 +223,65 @@ export function createDomain(host) {
       save('sources', {...s, deleted:true});
       return {status:true};
     },
-    getPublic(request) { return publicSource(enriched(source(request.id))); },
-    createPayment(request) { return begin(enriched(source(request.id)), request); },
+    getPublic(request) { return publicSource(source(request.id)); },
+    createPayment(request) { return begin(source(request.id), request); },
     paymentStatus(request) {
       const attempt = row('attempts', request.attempt);
-      const found = all('receipts', {source_id:attempt.source_id}).find(r => r.attempt === attempt.id);
-      return {paid:!!found, ...(KIND === 'eightball' && found ? {word:found.details.word} : {})};
+      if (attempt.payment_hash) return {paid:recover(attempt)};
+      // An event can arrive before invoice creation returns its hash.
+      return {paid:receipts(attempt.source_id).some(r => r.attempt === attempt.id)};
+    },
+    recoverPayment(request) {
+      return {paid:recover(row('attempts', request.attempt), true)};
+    },
+    listUnsettled(request = {}) {
+      // Return IDs only. Each status lookup has a separate host budget so one
+      // unavailable payment or webhook cannot block the rest of the scan.
+      const offset = integer(request.offset ?? 0, 'offset', 0);
+      const page = host.page('attempts', {}, offset, 25);
+      const attempts = page.rows.filter(r => {
+        const {payment_hash} = JSON.parse(r.data);
+        if (!payment_hash) return false;
+        const saved = host.get('receipts', payment_hash);
+        return !saved || awaitingDelivery(JSON.parse(saved.data));
+      });
+      return {data:attempts.map(r => r.id), total:page.total};
     },
     listRecords(request = {}) {
       const offset = integer(request.offset ?? 0, 'offset', 0);
+      const forms = new Map();
       const page = host.page('receipts', {hidden:false, ...(request.source ? {source_id:text(request.source,'source ID',160)} : {})}, offset, 25);
       return {data:page.rows.map(r => {
         const v = JSON.parse(r.data);
-        const delivery = KIND === 'lnticket' ? host.get('deliveries', v.id) : null;
-        return {...v, ...(KIND === 'lnticket' ? row('attempts',v.attempt).details : v.details), form:v.source_id, webhook_status:delivery ? JSON.parse(delivery.data).status : v.details.webhook ? 'failed' : 'not-configured'};
-      }).filter(r => !r.hidden), total:page.total};
+        const {name, email, ltext, webhook} = row('attempts',v.attempt).details;
+        const saved = host.get('deliveries', v.id);
+        const delivery = saved && JSON.parse(saved.data);
+        let status = delivery?.status || (v.webhook_requested ? 'queued' : webhook ? 'unconfirmed' : 'not-configured');
+        if (webhook && status !== 'delivered') {
+          if (!forms.has(v.source_id)) forms.set(v.source_id, source(v.source_id, true));
+          const form = forms.get(v.source_id);
+          if (form.deleted || !form.webhook) status = 'disabled';
+          else if (!delivery && form.webhook !== webhook) status = 'changed';
+        }
+        return {id:v.id, name, email, ltext, form:v.source_id, wallet:v.wallet, paid:true,
+          time:v.time, sats:v.sats, webhook_status:status, webhook_code:delivery?.code,
+          webhook_attempts:delivery?.attempts || 0, webhook_time:delivery?.time};
+      }), total:page.total};
     },
     deleteRecord(request) {
       const r = row('receipts', request.id);
-      // Keep the accounting receipt so deletion cannot make an event count twice.
-      save('receipts', {...r, hidden:true, details:{...r.details, name:'', email:'', ltext:''}});
       const attempt = row('attempts', r.attempt);
-      save('attempts', {...attempt, details:{...attempt.details, name:'', email:'', ltext:''}});
+      // The owner lock excludes all other writers while the two updates commit.
+      host.transaction(txId => {
+        save('receipts', {...r, hidden:true, details:{}}, txId);
+        save('attempts', {...attempt, details:{}}, txId);
+      });
       return {status:true};
     },
-    retryWebhook(request) { return deliver(row('receipts', request.id)); },
+    retryWebhook(request) {
+      const receipt = row('receipts', request.id);
+      return deliver(receipt, row('attempts', receipt.attempt).details, true);
+    },
     handleInvoicePaid:recordEvent,
     lnurlPay(request) {
       const s = source(request.id);

@@ -3,7 +3,11 @@ package lnbits:extension;
 interface host {
   record storage-get-request { table: string, id: string }
   record storage-get-response { data-json: option<string> }
-  record storage-set-request { table: string, data-json: string }
+  record storage-set-request { table: string, data-json: string, tx-id: option<string> }
+  record transaction { tx-id: string }
+  storage-start-transaction: func() -> transaction;
+  storage-commit-transaction: func(request: transaction) -> storage-set-response;
+  storage-rollback-transaction: func(request: transaction) -> storage-set-response;
   record storage-set-response { ok: bool }
   record storage-paginated-request {
     table: string,
@@ -23,12 +27,17 @@ interface host {
     memo: string,
     extra: list<tuple<string, string>>
   }
+  record invoice-status-request { payment-hash: string, source-id: string }
+  record invoice-status-response { paid: bool, pending: bool, failed: bool, amount-msat: s64 }
+  invoice-status: func(request: invoice-status-request) -> invoice-status-response;
   record invoice-response {
     payment-hash: string,
     payment-request: string,
     checking-id: string
   }
-  record user-wallet-summary { id: string, name: string, currency: option<string> }
+  record user-wallet-summary {
+    id: string, name: string, currency: option<string>, wallet-type: string, receiving-ready: bool
+  }
   record list-user-wallets-response { wallets: list<user-wallet-summary> }
   record random-id-request { prefix: string }
   record random-id-response { id: string }
@@ -75,6 +84,8 @@ world extension {
   export get-public: func(request-json: string) -> string;
   export create-payment: func(request-json: string) -> string;
   export payment-status: func(request-json: string) -> string;
+  export recover-payment: func(request-json: string) -> string;
+  export list-unsettled: func(request-json: string) -> string;
   export list-records: func(request-json: string) -> string;
   export delete-record: func(request-json: string) -> string;
   export retry-webhook: func(request-json: string) -> string;

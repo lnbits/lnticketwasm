@@ -1,57 +1,76 @@
 # LNTicket WASM
 
-Independent WASM clone of `lnbits/extensions/lnticket` in this checkout. Extension ID: `lnticketwasm`. Version 0.1.0, minimum LNbits 1.7.1.
+Charge a flat rate or a price per word for a private support ticket. This is the WASM version of [LNTicket](https://github.com/lnbits/lnticket). Its storage is separate from the Python extension. Existing Python records and URLs are not migrated.
 
-## Features
+## Installation
 
-Create, edit, delete and share forms; flat/per-word sat prices; paid contact submissions; ticket detail and deletion; form/ticket CSV exports; optional HTTPS webhooks with visible delivery state and retry.
+Use LNbits **1.8.0-rc1** with the WASM capabilities in [dev 8cb59c1](https://github.com/lnbits/lnbits/commit/8cb59c1d92a57280687e5729b7a15babe443eef2). Earlier builds labeled with the same version may lack invoice status, owner locks or storage transactions. Install `dist/lnticketwasm-0.1.0.zip` through WASM extension management. The GitHub source archive includes development scripts and is unsuitable for installation. Review the permissions and enable the extension for your account.
 
-The browser uses the LNbits iframe bridge; server logic runs in a WebAssembly component. The extension requests no outgoing-payment permissions. All private records are owner-scoped. Public responses omit wallet credentials and internal configuration.
+| Permission | Purpose |
+| --- | --- |
+| `ext.storage.read`, `ext.storage.write` | Owner-scoped forms, payment attempts, receipts and delivery state |
+| `ext.storage.transaction` | Clear ticket data and hide its receipt in one transaction |
+| `wallet.list` | Select a Lightning wallet that can receive payments |
+| `wallet.create_invoice_public` | Create invoices for the wallet bound to a stored attempt |
+| `wallet.invoice_status` | Read stored payment status for a matching attempt |
+| `utils.basic` | Decode invoice amount and expiry |
+| `http.request` | POST paid tickets to approved HTTPS origins only |
 
-## Build and checks
+No spending grants or additional runtime services are required. The optional webhook needs a reachable public HTTPS receiver. Run one LNbits process per database so all writers share the same owner lock.
 
-Use an already installed `jco` compiler (validated with @bytecodealliance/jco 1.32.1), Node, and this checkout's Python environment. No new project dependencies are needed.
+## Forms and tickets
+
+Open `/ext/lnticketwasm` and select **New Form**. Pick a receiving wallet, name, optional description and positive whole-sat rate. Toggle **Charge flat rate** to charge once per message. Use the link or QR action to share `/ext/lnticketwasm/<id>`. Anyone with the link can see the form name, description and price.
+
+The payer enters a name, optional email and a message of up to 16,000 characters. The server counts whitespace-separated words and computes the price. Closing and reopening the invoice for the same draft reuses the submission key. Canceling, changing the draft, reloading or letting the invoice expire can start a distinct submission. Check payment before starting over after an interrupted request.
+
+Paid tickets appear in **Tickets**. Open a ticket for its full message, timestamp and webhook outcome. Copy the reply address to use it in your mail app. The sandbox restricts external application links. Export either table through LNbits' CSV confirmation dialog. Exports include all pages, subject to the 10,000 row and 1 MiB bridge limits. Protect exported files because forms contain webhook URLs and tickets contain contact data.
+
+Deleting a ticket clears its private details from the attempt and receipt. Its hidden accounting receipt still counts towards revenue and prevents event replay. Deleting a form stops new payments and webhook deliveries for that form. Outstanding invoices can still settle.
+
+## Settlement and recovery
+
+An attempt snapshots the price, wallet and private message before invoice creation. Paid events use core's immutable payment binding and validate extension, source, payment hash, successful status and millisatoshi amount. Receipts are keyed by hash. Mutating payment operations, form changes, retries and ticket deletion share the host's per-owner lock. Invoice creation and storage cannot be one transaction. If a wallet call is interrupted, the same submission key cannot issue another invoice.
+
+Polling checks the stored invoice status if no receipt exists. **Recover payments** (the sync icon above Tickets) checks outstanding attempts across all pages, including after the payer leaves. Core performs funding source reconciliation. The extension never contacts the Lightning backend directly. A payment missing from core or lacking its trusted binding cannot be recovered this way. The form totals scan is bounded at 20,000 receipts per form.
+
+## Webhooks
+
+In **Extension Permissions**, add the approved public HTTPS origin, for example `https://hooks.example.com`. The shipped grant has an empty allowlist. Add the full receiver URL in the form editor. For a custom package, run `node dev/scripts/configure-webhooks.mjs https://hooks.example.com` before `make package`. Core checks destinations, disallows credentials and private networks and does not follow redirects.
+
+The receiving service gets a JSON POST with `form`, `name`, `email` and `content`. Deduplicate by the stable `X-LNbits-Ticket-ID` header. The receiver should return a 2xx response promptly. A lost response followed by a manual retry may repeat a delivery.
+
+- The paid event sends immediately. When polling recovers payment first, delivery is **queued** until the event arrives or the owner runs **Recover payments**. This keeps webhook destinations and host errors out of public requests.
+- **Delivered** means a 2xx response. **Failed** records a different status code. **Unconfirmed** means success could not be established, for example after a denied origin or timeout. Payment remains recorded in every case.
+- A changed destination requires manual approval. A disabled or deleted form cannot send. Review the form URL and use **Retry webhook** to send to its current approved destination. Successfully delivered tickets cannot be sent again.
+
+## API
+
+Routes are under `/api/v1/ext/lnticketwasm`. Responses contain `{ok:true,data}` or `{ok:false,error}`. Management calls require a logged-in LNbits user. Lists have 25 rows per page and accept an `offset`.
+
+| Method and path | Purpose |
+| --- | --- |
+| GET /wallets | List receiving wallets |
+| GET /forms, POST /forms, PUT /forms/{id}, DELETE /forms/{id} | Manage forms |
+| GET /records, DELETE /tickets/{id} | List paid tickets or delete one |
+| GET /unsettled, POST /recover | List unresolved attempt IDs or check one with `{attempt}` |
+| POST /tickets/{id}/webhook | Retry a delivery as the owner |
+| GET /public/{id} | Read a public form |
+| POST /public/{id}/payments | Supply `name`, optional `email`, `ltext` and `submission` |
+| GET /payments/{attempt} | Read paid status only |
+
+Generate a random 128-bit `submission` value as 32 lowercase hexadecimal characters per ticket. Reuse it for retries on that form with the same contact data and message. A successful response includes `attempt`, `payment_hash`, `payment_request`, `amount_msat`, `sats` and `expires_at`. An already settled retry returns `attempt` and `paid:true`.
+
+## Build and verification
+
+Use Node.js, an installed `@bytecodealliance/jco` (tested with 1.37.0), and the LNbits Python environment. For a standalone checkout, set `PYTHONPATH` to the target LNbits source root and `PYTHON` to its virtual environment's Python executable.
 
 ```sh
 make check
 make build JCO=/path/to/jco
 make runtime-check
 make package
+(cd dist && shasum -a 256 -c lnticketwasm-0.1.0.zip.sha256)
 ```
 
-`make check` runs domain regressions, JS syntax checks, and manifest checks. `make runtime-check` instantiates the compiled component through LNbits' real host/WIT adapters with isolated SQLite storage and FakeWallet invoices. It checks schema creation, two-owner isolation, missing permissions, invoice creation, settlement, and replay. The Python helper scripts are development tools; `make package` excludes them from the installable ZIP and runs LNbits' archive validator.
-
-Sources are in `dev/src`; browser code is in `static`; schema and declarative migrations are in `storage`. Build directly in this directory. Each clone is self-contained.
-
-## Installation
-
-Install `dist/lnticketwasm-0.1.0.zip` through the normal WASM installation/permission approval workflow. Use the accompanying SHA-256 file to check the release artifact. This package requires the approved host changes in this checkout: optional public-invoice LNURL metadata, the CSV/print parent bridge, and the read-only theme bridge. A stock 1.7.1 build without those changes does not provide all clone features.
-
-After activation, management is at `/ext/lnticketwasm`; public links are `/ext/lnticketwasm/<id>`. The clone has separate storage and can coexist with its Python original. Existing Python records and URLs are not automatically migrated. Installation, activation and permissions in the running instance are separate from building this directory.
-
-## API
-
-Registered endpoints are under `/api/v1/ext/lnticketwasm`; see `config.json` for exact routes, authentication and public owner-context sources. Normal operations return `{"ok":true,"data":...}` or `{"ok":false,"error":"..."}`; LNURL routes return protocol objects directly. Management lists are paginated in batches of 25 using `offset`. Authenticated requests use the LNbits account session, not Python extension wallet-key authentication.
-
-Payment creation returns `attempt`, `payment_hash`, `payment_request`, `sats`, and expiry. `/payments/<attempt>` exposes payment status only (plus Eightball's response after settlement). Public request data never determines the receiving wallet or overrides the configured price. Public invoice URLs are bearer links and must be shared only with their intended recipients.
-
-## Payment correctness and limits
-
-Payment attempts snapshot the receiving wallet, amount and private data before invoice creation. Successful settlements validate extension, source, hash, amount and wallet binding. Receipts use the payment hash as their stable ID, so duplicate events cannot add the same payment twice. Deleting a source hides it but preserves outstanding invoice bindings and accounting records.
-
-Public payment polling currently reads the recorded settlement events. The core event dispatcher has no durable retry queue, and the existing WASM API cannot independently look up a missed settlement. A restricted invoice-status host API is awaiting separate approval; until then this remains a recovery-parity gap with the Python originals.
-
-The current storage host has no multi-operation transactions or compare-and-set. Invoice creation and receipt writes are not one transaction. A timeout after invoice creation can leave an unreturned invoice; it does not reverse payment. Receipts remain authoritative, and totals are computed from them rather than mutable counters. Aggregate scans are bounded at 20,000 records per source; CSV exports are bounded at 10,000 rows and 1 MiB.
-
-The UI follows the original Quasar layouts, table columns and top dialogs, including the public payment pages. Render functions use the existing LNbits Vue/Quasar assets inside the sandbox without compiling Jinja or Vue templates. Colors, gradients and light/dark mode follow the active LNbits theme through the read-only theme bridge, including live changes. CSV and printing require a parent confirmation. Unlike the Python originals, public pages receive no wallet API keys. Prices and ownership are enforced by the server.
-
-## Webhooks
-
-No outbound hosts are granted by default. Before packaging, run:
-
-```sh
-node dev/scripts/configure-webhooks.mjs https://hooks.example.com
-make package
-```
-
-Approve the resulting HTTP permission during installation/update. The form can then use HTTPS URLs on that origin. Core rejects private-network targets, credentials and redirects. Webhooks preserve the original JSON body (`form`, `name`, `email`, `content`) and add `X-LNbits-Ticket-ID` for receiver-side deduplication. Delivery is at-least-once: concurrent event delivery or a lost HTTP response may repeat a webhook. Paid tickets survive delivery failure; use Retry webhook in the merchant view. A deleted ticket keeps its accounting receipt but is hidden and its contact/message fields are cleared in that receipt.
+The checks cover the domain, JavaScript syntax, manifest, WIT, SQLite migrations, compiled host calls, FakeWallet invoices, permission boundaries, duplicate submissions, recovery, delivery retries and deletion. The host test simulates wallet storage, DNS and HTTP transport. The runtime package excludes Python and development data.

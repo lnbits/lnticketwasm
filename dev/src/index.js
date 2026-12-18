@@ -21,6 +21,8 @@ export function deleteSource(request) { return run('deleteSource', request, fals
 export function getPublic(request) { return run('getPublic', request, false); }
 export function createPayment(request) { return run('createPayment', request, false); }
 export function paymentStatus(request) { return run('paymentStatus', request, false); }
+export function recoverPayment(request) { return run('recoverPayment', request); }
+export function listUnsettled(request) { return run('listUnsettled', request); }
 export function listRecords(request) { return run('listRecords', request, false); }
 export function deleteRecord(request) { return run('deleteRecord', request, false); }
 export function retryWebhook(request) { return run('retryWebhook', request, false); }
