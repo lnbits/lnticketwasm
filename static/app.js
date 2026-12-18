@@ -72,6 +72,8 @@
     editor: null,
     share: null,
     ticket: null,
+    retry: null,
+    checking: '',
     deleting: null,
     payment: null,
     paymentStatus: '',
@@ -131,7 +133,8 @@
     column('Name', 'name'),
     column('Email', 'email'),
     column('Ticket', 'ltext'),
-    column('Cost', 'sats')
+    column('Cost', 'sats'),
+    column('Webhook', 'webhook_status')
   ]
   async function run(action) {
     if (state.busy) return
@@ -257,6 +260,46 @@
     await loadList()
     if (kind === 'lnticket') await loadList(true)
   }
+  async function recoverTickets() {
+    let count = 0
+    let errors = 0
+    try {
+      for (let offset = 0; ; offset += 25) {
+        const page = await api(`/unsettled?offset=${offset}`)
+        for (const attempt of page.data) {
+          state.checking = `Checking payment ${++count}…`
+          try {
+            await api('/recover', 'POST', {attempt})
+          } catch {
+            // A missing payment or blocked webhook may trap one request.
+            errors++
+          }
+        }
+        if (offset + 25 >= page.total) break
+      }
+      await refresh()
+      await client.notify(
+        errors
+          ? `${errors} checks could not finish. Review ticket delivery status and retry.`
+          : `Checked ${count} outstanding payments.`,
+        errors ? 'warning' : 'positive'
+      )
+    } finally {
+      state.checking = ''
+    }
+  }
+  async function retryWebhook(ticket) {
+    state.retry = null
+    try {
+      const result = await api(`/tickets/${ticket.id}/webhook`, 'POST', {})
+      await client.notify(
+        `Webhook ${result.status}`,
+        result.status === 'delivered' ? 'positive' : 'warning'
+      )
+    } finally {
+      await loadList(true)
+    }
+  }
   async function exportCsv(records = false) {
     const rows = []
     const columns = records ? recordColumns : sourceColumns
@@ -321,7 +364,9 @@
         walletSelect(d),
         input('Form name', d, 'name', {maxlength: 512}),
         input('Webhook (optional)', d, 'webhook', {
-          hint: 'A URL to be called whenever this link receives a payment.'
+          type: 'url',
+          maxlength: 2048,
+          hint: 'Use a public HTTPS origin approved in Extension Permissions. Paid tickets send the name, email and message.'
         }),
         input('Description', d, 'description', {
           type: 'textarea',
@@ -339,7 +384,7 @@
             })
           ]),
           h('div', {class: 'col-7'}, [
-            input('Amount', d, 'amount', {type: 'number', min: 0, step: 1})
+            input('Amount', d, 'amount', {type: 'number', min: 1, step: 1})
           ])
         ])
       ]
@@ -422,7 +467,7 @@
             label: `${d.id ? 'Update' : 'Create'} ${singular}`,
             type: 'submit',
             loading: state.busy,
-            disable: !d.wallet
+            disable: !d.wallet || !d.name.trim() || !(d.amount > 0)
           }),
           () => {
             state.editor = null
@@ -463,6 +508,16 @@
               row(
                 records
                   ? [
+                      ...(r.email
+                        ? [
+                            icon(
+                              'email',
+                              'Copy reply address',
+                              () => copy(r.email),
+                              {class: 'q-mr-xs'}
+                            )
+                          ]
+                        : []),
                       icon('launch', 'View ticket', () => {
                         state.ticket = r
                       })
@@ -517,14 +572,16 @@
                         )
                       ]
                     : []),
-                  ...(records && r.webhook_status === 'failed'
+                  ...(records &&
+                  ['failed', 'unconfirmed', 'changed', 'queued'].includes(
+                    r.webhook_status
+                  )
                     ? [
                         icon(
                           'refresh',
                           'Retry webhook',
-                          async () => {
-                            await api(`/tickets/${r.id}/webhook`, 'POST', {})
-                            await loadList(true)
+                          () => {
+                            state.retry = r
                           },
                           {flat: true, color: 'orange'}
                         )
@@ -581,10 +638,20 @@
           row(
             [
               h('div', {class: 'col'}, [heading(name)]),
+              records
+                ? icon('sync', 'Recover payments', recoverTickets, {
+                    flat: true,
+                    color: 'grey',
+                    loading: !!state.checking
+                  })
+                : null,
               flat('Export to CSV', () => exportCsv(records))
             ],
             'no-wrap q-mb-md'
           ),
+          records && state.checking
+            ? h('small', {role: 'status'}, state.checking)
+            : null,
           managementTable(records)
         ])
       ])
@@ -621,6 +688,28 @@
             ]),
             h(Q.QSeparator),
             h(Q.QList, {}, () => [
+              h(
+                Q.QExpansionItem,
+                {icon: 'info', label: 'Info', group: 'extras'},
+                () =>
+                  section([
+                    h(
+                      'p',
+                      {},
+                      'Charge a flat rate or a price per word for support tickets.'
+                    ),
+                    h(
+                      'p',
+                      {},
+                      'Use Recover payments in the Tickets table if a paid ticket is missing. Check webhook status in the ticket details.'
+                    ),
+                    flat('Swagger API', () =>
+                      client.openNewTab(
+                        location.origin + '/docs#/LNTicket%20WASM'
+                      )
+                    )
+                  ])
+              ),
               apiHelp(),
               ...(kind === 'eightball'
                 ? [
@@ -670,12 +759,33 @@
     await Q.copyToClipboard(value)
     await client.notify('Copied to clipboard.', 'positive')
   }
+  // Keep the key across transport errors, retries and reopening the same invoice.
+  // Contact details and the submission key never enter the status URL.
+  let submission
+  function submitTicket(contact) {
+    const draft = JSON.stringify(contact)
+    if (!submission || submission.draft !== draft) {
+      const bytes = crypto.getRandomValues(new Uint8Array(16))
+      const key = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join(
+        ''
+      )
+      submission = {draft, key}
+    }
+    return startPayment({...contact, submission: submission.key})
+  }
+  function ticketPaid() {
+    closePayment()
+    submission = null
+    state.contact = {name: '', email: '', ltext: ''}
+    client.notify('Sats received, thanks!', 'positive').catch(() => {})
+  }
   async function startPayment(data) {
     const invoice = await api(
       `/public/${state.public.id}/payments`,
       'POST',
       data
     )
+    if (invoice.paid) return ticketPaid()
     state.payAmount = null
     state.payment = invoice
     state.paymentStatus = 'Waiting for payment…'
@@ -697,18 +807,18 @@
             state.public = await api(
               `/public/${encodeURIComponent(state.context.routeParams.id)}`
             )
-          if (kind === 'lnticket')
-            state.contact = {name: '', email: '', ltext: ''}
+          if (kind === 'lnticket') ticketPaid()
           return
         }
         if (invoice.expires_at && Date.now() / 1000 > invoice.expires_at) {
+          submission = null
           state.paymentStatus = 'Invoice expired. Please request a new payment.'
           return
         }
         timer = setTimeout(poll, 2500)
       } catch (error) {
-        if (!state.payment) return
-        state.paymentStatus = error.message
+        if (state.payment?.attempt !== invoice.attempt) return
+        state.paymentStatus = 'Could not check payment. Retrying…'
         timer = setTimeout(poll, 5000)
       }
     }
@@ -725,16 +835,16 @@
       h('div', {class: 'col-12 col-md-7 col-lg-6'}, [
         card(
           [
-            section([
-              h('h3', {class: 'q-my-none'}, s.name),
+            h(Q.QCardSection, {class: 'q-pa-none'}, () => [
+              h('h3', {class: 'q-my-none break-all'}, s.name),
               h('br'),
-              h('h5', {class: 'q-my-none'}, s.description),
+              h('h5', {class: 'q-my-none break-all'}, s.description),
               h('br'),
               h(
                 Form,
                 {
                   class: 'q-gutter-md',
-                  onSubmit: () => run(() => startPayment({...d}))
+                  onSubmit: () => run(() => submitTicket(d))
                 },
                 () => [
                   input('Your name', d, 'name', {maxlength: 200}),
@@ -765,6 +875,7 @@
                       disable: !d.name.trim() || !words
                     }),
                     () => {
+                      submission = null
                       state.contact = {name: '', email: '', ltext: ''}
                     }
                   )
@@ -972,6 +1083,7 @@
   function dialogs() {
     const share = state.share
     const ticket = state.ticket
+    const retry = state.retry
     const deleting = state.deleting
     const p = state.payment
     const pay = state.payAmount
@@ -1005,6 +1117,28 @@
           : []
       ),
       dialog(
+        retry,
+        () => {
+          state.retry = null
+        },
+        retry
+          ? [
+              heading('Retry webhook?'),
+              h(
+                'p',
+                {class: 'q-mt-md'},
+                'This will send the ticket name, email and message to the current webhook configured for this form. A previous attempt may already have arrived.'
+              ),
+              dialogActions(
+                btn('Retry', () => retryWebhook(retry)),
+                () => {
+                  state.retry = null
+                }
+              )
+            ]
+          : []
+      ),
+      dialog(
         ticket,
         () => {
           state.ticket = null
@@ -1021,7 +1155,17 @@
               section([
                 h('p', {class: 'ticket-content'}, ticket.ltext),
                 ...(ticket.webhook_status !== 'not-configured'
-                  ? [h('small', {}, `Webhook: ${ticket.webhook_status}`)]
+                  ? [
+                      h('small', {}, [
+                        `Webhook: ${ticket.webhook_status}`,
+                        ticket.webhook_code
+                          ? ` (HTTP ${ticket.webhook_code})`
+                          : '',
+                        ticket.webhook_time
+                          ? ` · ${ticket.webhook_attempts} attempts · ${date(ticket.webhook_time)}`
+                          : ''
+                      ])
+                    ]
                   : [])
               ]),
               row(
@@ -1077,7 +1221,7 @@
         closePayment,
         p
           ? [
-              qr(p.payment_request.toUpperCase()),
+              qr('lightning:' + p.payment_request.toUpperCase()),
               h('p', {class: 'text-center q-mt-md'}, `${p.sats} sats`),
               h(
                 'p',

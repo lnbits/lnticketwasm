@@ -3,7 +3,7 @@
   "name": "LNTicket WASM",
   "short_description": "WASM clone of the LNTicket Python extension.",
   "version": "0.1.0",
-  "min_lnbits_version": "1.7.1",
+  "min_lnbits_version": "1.8.0-rc1",
   "extension_type": "wasm",
   "wasm": {
     "module": "wasm/module.wasm",
@@ -28,11 +28,13 @@
       },
       {
         "name": "update-source",
-        "visibility": "authenticated"
+        "visibility": "authenticated",
+        "sync": true
       },
       {
         "name": "delete-source",
-        "visibility": "authenticated"
+        "visibility": "authenticated",
+        "sync": true
       },
       {
         "name": "get-public",
@@ -40,11 +42,22 @@
       },
       {
         "name": "create-payment",
-        "visibility": "public"
+        "visibility": "public",
+        "sync": true
       },
       {
         "name": "payment-status",
-        "visibility": "public"
+        "visibility": "public",
+        "sync": true
+      },
+      {
+        "name": "recover-payment",
+        "visibility": "authenticated",
+        "sync": true
+      },
+      {
+        "name": "list-unsettled",
+        "visibility": "authenticated"
       },
       {
         "name": "list-records",
@@ -52,15 +65,18 @@
       },
       {
         "name": "delete-record",
-        "visibility": "authenticated"
+        "visibility": "authenticated",
+        "sync": true
       },
       {
         "name": "retry-webhook",
-        "visibility": "authenticated"
+        "visibility": "authenticated",
+        "sync": true
       },
       {
         "name": "handle-invoice-paid",
-        "visibility": "event"
+        "visibility": "event",
+        "sync": true
       }
     ]
   },
@@ -165,6 +181,18 @@
       }
     },
     {
+      "method": "POST",
+      "path": "/recover",
+      "export": "recover-payment",
+      "auth": "user"
+    },
+    {
+      "method": "GET",
+      "path": "/unsettled",
+      "export": "list-unsettled",
+      "auth": "user"
+    },
+    {
       "method": "GET",
       "path": "/records",
       "export": "list-records",
@@ -199,6 +227,10 @@
       "description": "Manage this owner\u2019s extension records."
     },
     {
+      "id": "ext.storage.transaction",
+      "description": "Clear private contact data and hide a deleted ticket atomically."
+    },
+    {
       "id": "wallet.list",
       "description": "Choose an owned receiving wallet."
     },
@@ -215,6 +247,15 @@
           "wallet_field": "wallet"
         }
       ]
+    },
+    {
+      "id": "wallet.invoice_status",
+      "description": "Recover paid invoices for stored attempts when a payment event is missed."
+    },
+    {
+      "id": "http.request",
+      "description": "Deliver paid ticket webhooks to HTTPS origins explicitly approved by the administrator.",
+      "policies": []
     }
   ]
 }

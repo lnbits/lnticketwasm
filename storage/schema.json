@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "tables": {
     "sources": {
       "fields": [
@@ -38,6 +38,11 @@
         {
           "name": "data",
           "type": "string"
+        },
+        {
+          "name": "submission",
+          "type": "string",
+          "default": ""
         }
       ]
     },
@@ -85,6 +90,11 @@
       "table": "receipts",
       "name": "receipts_source",
       "field": "source_id"
+    },
+    {
+      "table": "attempts",
+      "name": "attempts_submission",
+      "field": "submission"
     }
   ]
 }

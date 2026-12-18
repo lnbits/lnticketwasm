@@ -1,0 +1,19 @@
+{
+  "version": 2,
+  "description": "Index submission keys without changing existing payment bindings.",
+  "operations": [
+    {
+      "op": "add_field",
+      "table": "attempts",
+      "field": "submission",
+      "type": "string",
+      "default": ""
+    },
+    {
+      "op": "create_index",
+      "table": "attempts",
+      "name": "attempts_submission",
+      "field": "submission"
+    }
+  ]
+}
